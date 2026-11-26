@@ -20,6 +20,7 @@ from . import db, solver
 from .csvio import CsvError, parse_flows_csv
 from .domain import (DataError, Model, build_model, named_entries,
                      named_margins)
+from .limits import QueryGate, query_concurrency_from_env
 
 
 class SupplementItem(BaseModel):
@@ -35,7 +36,11 @@ class SupplementBatch(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
-    yield
+    app.state.query_gate = QueryGate(query_concurrency_from_env())
+    try:
+        yield
+    finally:
+        app.state.query_gate.shutdown()
 
 
 app = FastAPI(
@@ -134,11 +139,73 @@ def _read_csv(upload: UploadFile, label: str) -> dict:
         _err(422, f"{label} 解析失败: {e}")
 
 
+# ---------- 查询应答（在查询闸门的名额内执行） ----------
+#
+# 以下两个函数都是同步函数，由 QueryGate 放到专用线程池中执行：
+# 取得名额之后才读取快照，随后只基于该快照组装整份答复。
+# 一旦开始，就不再接触数据库，补报因此不会被求解阻塞。
+
+def _snapshot_or_404(cohort_id: str):
+    snap = db.snapshot(cohort_id)
+    if snap is None:
+        _err(404, f"届别 {cohort_id} 不存在")
+    return snap
+
+
+def _table_payload(cohort_id: str) -> dict:
+    snap = _snapshot_or_404(cohort_id)
+    m = _model_or_409(cohort_id, snap["flows"]["s1_s2"],
+                      snap["flows"]["s2_s3"], snap["supplements"])
+    try:
+        w = solver.find_table(m.n1, m.n2, m.n3, m.a, m.b, m.z)
+    except solver.Infeasible:
+        _err(409, "已生效数据不可行（不应发生，请检查写入路径）")
+    return {"cohort_id": cohort_id, "table": _witness_json(m, w)}
+
+
+def _bounds_payload(cohort_id: str, from_major: str, to_major: str) -> dict:
+    snap = _snapshot_or_404(cohort_id)
+    m = _model_or_409(cohort_id, snap["flows"]["s1_s2"],
+                      snap["flows"]["s2_s3"], snap["supplements"])
+    i0, k0 = m.idx1(from_major), m.idx3(to_major)
+    if i0 is None:
+        _err(404, f"「{from_major}」不是第一学期专业",
+             [f"可选: {', '.join(m.majors1)}"])
+    if k0 is None:
+        _err(404, f"「{to_major}」不是第三学期专业",
+             [f"可选: {', '.join(m.majors3)}"])
+    try:
+        lo, w_lo, hi, w_hi = solver.bounds_for_pair(
+            m.n1, m.n2, m.n3, m.a, m.b, m.z, (i0, k0))
+    except solver.Infeasible:
+        _err(409, "已生效数据不可行（不应发生，请检查写入路径）")
+    fixed = snap["supplements"].get((from_major, to_major))
+    return {
+        "cohort_id": cohort_id,
+        "pair": {"from_major": from_major, "to_major": to_major},
+        "snapshot": {"total_students": m.total_students,
+                     "n_supplements": len(m.z)},
+        "verified_value": fixed,
+        "lower": {"value": lo, "table": _witness_json(m, w_lo)},
+        "upper": {"value": hi, "table": _witness_json(m, w_hi)},
+    }
+
+
+async def _await_query(fn, *args):
+    """占用一个查询名额执行 fn；排队在此处等待，满额即排队。"""
+    return await _gate().run(fn, *args)
+
+
 # ---------- 接口 ----------
+
+def _gate() -> QueryGate:
+    return app.state.query_gate
+
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    """健康检查；query_gate 可观察两种查询的并发占用与排队情况。"""
+    return {"status": "ok", "query_gate": _gate().stats()}
 
 
 @app.get("/api/cohorts")
@@ -228,54 +295,24 @@ def get_cohort(cohort_id: str):
 
 
 @app.get("/api/cohorts/{cohort_id}/table")
-def get_table(cohort_id: str):
-    """任一满足全部生效汇总的三学期去向表及其三张二维汇总。"""
-    snap = db.snapshot(cohort_id)
-    if snap is None:
-        _err(404, f"届别 {cohort_id} 不存在")
-    m = _model_or_409(cohort_id, snap["flows"]["s1_s2"],
-                      snap["flows"]["s2_s3"], snap["supplements"])
-    try:
-        w = solver.find_table(m.n1, m.n2, m.n3, m.a, m.b, m.z)
-    except solver.Infeasible:
-        _err(409, "已生效数据不可行（不应发生，请检查写入路径）")
-    return {"cohort_id": cohort_id, "table": _witness_json(m, w)}
+async def get_table(cohort_id: str):
+    """任一满足全部生效汇总的三学期去向表及其三张二维汇总。
+
+    与上下界查询共用同一个并发上限：取得名额后才读取快照，
+    整份见证表基于该快照生成。
+    """
+    return await _await_query(_table_payload, cohort_id)
 
 
 @app.get("/api/cohorts/{cohort_id}/bounds")
-def get_bounds(cohort_id: str,
+async def get_bounds(cohort_id: str,
                from_major: str = Query(description="第一学期专业"),
                to_major: str = Query(description="第三学期专业")):
     """指定首末专业对的人数上下界，各附一张达到界值、
     且符合全部生效汇总的三学期去向表。
 
-    整个回答基于同一次快照（同一套已生效数据）计算；
-    求解在快照读取后进行，不阻塞补报入库。
+    与见证表查询共用同一个并发上限：取得名额后才读取快照，
+    整份回答（上下界、见证表、verified_value）都基于该快照计算。
+    求解不占用数据库锁，补报可在求解期间入库。
     """
-    snap = db.snapshot(cohort_id)   # 一次快照，之后求解不占库锁
-    if snap is None:
-        _err(404, f"届别 {cohort_id} 不存在")
-    m = _model_or_409(cohort_id, snap["flows"]["s1_s2"],
-                      snap["flows"]["s2_s3"], snap["supplements"])
-    i0, k0 = m.idx1(from_major), m.idx3(to_major)
-    if i0 is None:
-        _err(404, f"「{from_major}」不是第一学期专业",
-             [f"可选: {', '.join(m.majors1)}"])
-    if k0 is None:
-        _err(404, f"「{to_major}」不是第三学期专业",
-             [f"可选: {', '.join(m.majors3)}"])
-    try:
-        lo, w_lo, hi, w_hi = solver.bounds_for_pair(
-            m.n1, m.n2, m.n3, m.a, m.b, m.z, (i0, k0))
-    except solver.Infeasible:
-        _err(409, "已生效数据不可行（不应发生，请检查写入路径）")
-    fixed = snap["supplements"].get((from_major, to_major))
-    return {
-        "cohort_id": cohort_id,
-        "pair": {"from_major": from_major, "to_major": to_major},
-        "snapshot": {"total_students": m.total_students,
-                     "n_supplements": len(m.z)},
-        "verified_value": fixed,
-        "lower": {"value": lo, "table": _witness_json(m, w_lo)},
-        "upper": {"value": hi, "table": _witness_json(m, w_hi)},
-    }
+    return await _await_query(_bounds_payload, cohort_id, from_major, to_major)

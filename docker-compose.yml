@@ -4,6 +4,9 @@ services:
     image: majorflow-app:latest
     ports:
       - "8000:8000"
+    environment:
+      # 上下界查询与见证表查询共用的并发上限；满额后排队。
+      QUERY_CONCURRENCY: "2"
     volumes:
       - app-data:/data
     restart: unless-stopped
